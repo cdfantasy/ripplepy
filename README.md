@@ -233,7 +233,7 @@ ripplepy/
   (the `bench_*.py` scripts additionally require `simsopt` and `neo`).
 - **Numerical conventions:** $\varepsilon_{\mathrm{eff}}^{3/2}$ is evaluated only on
   certified regular surfaces; the walk stops at the first surface that fails the
-  smoothness/gap/geometry gates, followed by one bisection to locate the last closed
+  smoothness/geometry gates, followed by one bisection to locate the last closed
   surface. The cheap walk tier is meant for trends and ranking; absolute values should be
   taken from the full tier.
 - **Cross-checks:** `boozer_eps_verify.py` is a development-only pure-Python

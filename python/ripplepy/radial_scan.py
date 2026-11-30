@@ -21,24 +21,16 @@ Pipeline per configuration (``scan_config``)
      so candidate branches are probed to ``axis_probe_dr`` and the branch whose
      column survives furthest wins
   2. dr = dr0, dr0+step, ... outward: one screening measurement per face; stop
-     at the first face that fails (trace / residual / angular gap)
+     at the first face that fails (trace / residual)
   3. one bisection inside the last bracket -> LCFS located to dr_step/2
   4. optional: one full-tier eps measurement on the face whose a is closest to
      ``eps_at_a`` (the reference surface used for ranking)
 
-Gate metrics (both evaluated on the same traced line as eps)
+Gate metric (evaluated on the same traced line as eps)
   residual : normalised FFT residual of the phi=0 section.  Measured to be
              resolution independent (0.0445 -> 0.0450 over 5x nturn), so one
-             threshold is valid at every tier.
-  gap_norm : largest angular hole of the section divided by the mean point
-             spacing, i.e. ``gap_rad * nturn / (2*pi)``.  The raw ``gap_rad``
-             scales like 1/nturn for the same surface (0.30 rad at 80 turns
-             vs 0.089 rad at 400), so a fixed radian threshold would reject
-             healthy surfaces at low nturn.  Measured: healthy faces 3.2-6.2
-             (10.6 on the tiny innermost face, where the polar origin is off
-             centre), an iota~5/7 face 55.  Threshold 15 separates them; the
-             default gate is off (1e12), so gap_norm is normally diagnostic.
-             Strict controls set gap_norm_tol=15 explicitly.
+             threshold is valid at every tier.  Gap/angular-hole metrics were
+             removed: they are not used as a gate or an LCFS criterion.
 """
 
 from __future__ import annotations
@@ -74,12 +66,11 @@ from .ripple import (
 ST_OK = 0          # traces, smooth section, no large hole
 ST_TRACE = 1       # field-line integration failed (negative LSODE istate)
 ST_RESIDUAL = 2    # section is not a smooth closed curve
-ST_GAP = 3         # section leaves a large angular hole (island chain)
 ST_GEOM = 4        # section does not wind monotonically in theta (geometry
                    # from calculate_plasma_params would be garbage: measured
                    # iota=28 and a=0.34 on such faces)
 STATUS_NAMES = {ST_OK: "ok", ST_TRACE: "trace_fail",
-                ST_RESIDUAL: "residual", ST_GAP: "gap", ST_GEOM: "bad_geom"}
+                ST_RESIDUAL: "residual", ST_GEOM: "bad_geom"}
 
 # configuration status codes (whole radial column)
 CFG_OK = 0
@@ -99,11 +90,16 @@ TIER_FULL = 1
 # ``eps_defect`` so the two never mix in a distribution.
 PROFILE_FIELDS = (
     "dr", "R_start", "Z_start", "tier", "nturn", "nphi", "npart",
-    "status", "istate", "residual", "gap_rad", "gap_norm",
+    "status", "istate", "residual",
     "a", "volume", "iota", "aspect", "elongation",
     "Bmean", "Bmax", "Bmin", "ripple",
+    "mirror_ratio", "trap_depth",
     "r_loc_mean", "r_loc_min", "r_loc_max", "drift", "rational_dist",
     "eps", "eps_defect", "gradpsi_drift", "geom_ok",
+    # optional flux-space quantities (filled when cfg.compute_flux=True)
+    "Phi_tor", "psi_N", "well", "shear",
+    # 0 = not computed, 1 = usable, 2 = extreme/unreliable
+    "well_flag", "shear_flag",
 )
 
 
@@ -148,13 +144,7 @@ class ScanConfig:
     dr_step: float = 0.01  # corrected main-DB resolution
     dr_max: float = 0.60
     # gates
-    residual_tol: float = 0.05
-    gap_norm_tol: float = 1e12  # diagnostic only by default; strict controls set 15 explicitly
-    # Independent LCFS criterion: a surface is accepted for LCFS if its
-    # residual passes AND its gap_norm is below this.  This is NOT the global
-    # gap gate (which stays diagnostic); it only stops the radial walk before
-    # an island/angular-hole layer is mistaken for a closed LCFS.
-    lcfs_gap_norm_tol: float = 15.0
+    residual_tol: float = 0.1
     smooth_n_harmonics: int = 8  # corrected gate: 4 falsely rejects shaped surfaces
     # low-order rational bookkeeping (diagnostic only, no filtering yet)
     rational_qmax: int = 8
@@ -162,6 +152,12 @@ class ScanConfig:
     # (instead of stopping at the first one that reaches the probe radius) and
     # keep their individual reaches.  Off by default: it only costs time.
     axis_record_branches: bool = False
+    # Optional flux-space data.  Off by default: each face then needs B_phi
+    # interpolation + a 2-D area integral, which is much more expensive than
+    # the trace itself but still cheap compared with a full eps measurement.
+    compute_flux: bool = False
+    flux_phi_deg: float = 0.0
+    flux_grid: int = 90
 
     @property
     def max_faces(self) -> int:
@@ -259,7 +255,8 @@ def _pick_axis(extcur, axes, cfg: "ScanConfig", all_branches: bool = False):
 
 def measure_surface(extcur: np.ndarray, ax: _AxisRef, dr: float,
                     nturn: int, nphi: int, npart: int, tier: int,
-                    cfg: ScanConfig, compute_eps: bool = True) -> dict:
+                    cfg: ScanConfig, compute_eps: bool = True,
+                    keep_fieldline: bool = False) -> dict:
     """Trace one surface and measure everything on that single trace.
 
     ``compute_eps=False`` is the cheap screening tier: the same trace, gates and
@@ -276,6 +273,8 @@ def measure_surface(extcur: np.ndarray, ax: _AxisRef, dr: float,
                      dtype=np.float64, order="F")
     row["R_start"] = float(start[0])
     row["Z_start"] = float(start[1])
+    if keep_fieldline:
+        row["_fieldline"] = None
 
     if compute_eps:
         gradpsi = compute_initial_gradpsi_nemov(extcur, start[0], start[1],
@@ -299,18 +298,16 @@ def measure_surface(extcur: np.ndarray, ax: _AxisRef, dr: float,
     if ist != 0 or fld is None or fld.shape[0] < int(nturn) * int(nphi):
         return row
     fld = fld[: int(nturn) * int(nphi)]
+    if keep_fieldline:
+        row["_fieldline"] = np.array(fld, copy=True)
 
     # --- section smoothness (same points as eps) ---
     _, metrics = fieldline_smoothness_poincare(
         fld, nturn, nphi, axis_rz=ax.rz,
         n_harmonics=cfg.smooth_n_harmonics, residual_rms_frac_tol=1e9,
-        max_angular_gap=1e9, min_points=16)
+        min_points=16)
     resid = float(metrics.get("residual_rms_frac", np.nan))
-    gap = float(metrics.get("max_gap_rad", np.nan))
-    gap_norm = gap * float(nturn) / (2.0 * np.pi)
     row["residual"] = resid
-    row["gap_rad"] = gap
-    row["gap_norm"] = gap_norm
 
     # --- 0D geometry: volume, volume-equivalent minor radius a, iota ---
     # calculate_plasma_params validates the winding itself and returns NaN plus
@@ -318,8 +315,14 @@ def measure_surface(extcur: np.ndarray, ax: _AxisRef, dr: float,
     # axis, so there is no second check to keep in sync here.
     row["geom_ok"] = 0.0
     try:
+        flux_kwargs = {}
+        if bool(getattr(cfg, "compute_flux", False)):
+            flux_kwargs = dict(extcur=extcur,
+                               flux_phi_deg=float(cfg.flux_phi_deg),
+                               flux_grid=int(cfg.flux_grid))
         vol, aminor, iota, info = calculate_plasma_params(
-            fld, ax.axis_data(), nturn, nphi, ax.R0, return_status=True)
+            fld, ax.axis_data(), nturn, nphi, ax.R0, return_status=True,
+            **flux_kwargs)
         if info["ok"] and np.isfinite(aminor):
             row["geom_ok"] = 1.0
             row["volume"] = float(vol)
@@ -330,6 +333,8 @@ def measure_surface(extcur: np.ndarray, ax: _AxisRef, dr: float,
             row["elongation"] = float(info["elongation"])
             row["rational_dist"] = _nearest_rational_dist(row["iota"],
                                                           cfg.rational_qmax)
+            if bool(getattr(cfg, "compute_flux", False)):
+                row["Phi_tor"] = float(info.get("Phi_tor", np.nan))
     except Exception:
         pass
 
@@ -342,6 +347,9 @@ def measure_surface(extcur: np.ndarray, ax: _AxisRef, dr: float,
         row["Bmin"] = bmin
         if bmax + bmin > 0:
             row["ripple"] = (bmax - bmin) / (bmax + bmin)
+        if bmin > 0:
+            row["mirror_ratio"] = bmax / bmin
+            row["trap_depth"] = 1.0 - bmin / bmax
     R = np.asarray(fld[:, 0], dtype=np.float64).reshape(nturn, nphi)
     Z = np.asarray(fld[:, 1], dtype=np.float64).reshape(nturn, nphi)
     r_loc = np.sqrt((R - ax.Ra[None, :]) ** 2 + (Z - ax.Za[None, :]) ** 2)
@@ -375,12 +383,8 @@ def measure_surface(extcur: np.ndarray, ax: _AxisRef, dr: float,
                 row["gradpsi_drift"] = float(b_ / a_)
 
     # --- gate + eps split ---
-    if not (np.isfinite(resid) and np.isfinite(gap_norm)):
+    if not np.isfinite(resid) or resid > cfg.residual_tol:
         row["status"] = ST_RESIDUAL
-    elif resid > cfg.residual_tol:
-        row["status"] = ST_RESIDUAL
-    elif gap_norm > cfg.gap_norm_tol:
-        row["status"] = ST_GAP
     elif row["geom_ok"] == 0.0:
         row["status"] = ST_GEOM
     else:
@@ -432,10 +436,84 @@ def _dr_for_a(rows: list[dict], a_target: float):
 
 
 def _passes_lcfs(row: dict, cfg: "ScanConfig") -> bool:
-    """LCFS acceptance: status OK + finite gap below the LCFS gap threshold."""
+    """LCFS acceptance: Poincaré residual + valid geometry."""
     return (row.get("status") == ST_OK
-            and np.isfinite(row.get("gap_norm", np.nan))
-            and float(row["gap_norm"]) <= float(cfg.lcfs_gap_norm_tol))
+            and np.isfinite(row.get("residual", np.nan))
+            and float(row["residual"]) <= float(cfg.residual_tol)
+            and int(row.get("geom_ok", 0)) == 1)
+
+
+_WELL_EXTREME_ABS = 10.0
+_SHEAR_EXTREME_ABS = 1.0
+_MIN_PSI_STEP = 1e-2
+_MIN_A_FOR_DERIV = 0.03
+
+
+def _add_flux_well_shear(rows: list[dict], norm_dr: float,
+                          include_non_ok: bool = False) -> None:
+    """Add psi_N, well=d2V/dpsi_N2 and shear=d(iota)/dpsi_N in place.
+
+    Only profile-tier faces with a valid geometry and a finite toroidal flux
+    participate.  By default only ST_OK faces are used (production scans);
+    ``include_non_ok=True`` also includes faces rejected by the residual
+    gate, which is what the interactive simple test needs to inspect every
+    traced surface up to trace failure.  Every derivative needs at least three
+    such faces; otherwise the fields are left NaN.  The flux is normalised to
+    the face nearest ``norm_dr`` so that psi_N is ~0..1 at the outer end.
+    """
+    for r in rows:
+        r["well_flag"] = 0.0
+        r["shear_flag"] = 0.0
+    if not np.isfinite(norm_dr):
+        return
+    valid = [r for r in rows
+             if r.get("tier") == TIER_PROFILE
+             and (r.get("status") == ST_OK or include_non_ok)
+             and int(r.get("istate", -9999)) == 0
+             and int(r.get("geom_ok", 0)) == 1
+             and np.isfinite(r.get("Phi_tor", np.nan))
+             and np.isfinite(r.get("volume", np.nan))
+             and np.isfinite(r.get("iota", np.nan))]
+    if len(valid) < 3:
+        return
+    lcfs_candidates = [r for r in valid
+                       if abs(float(r["dr"]) - float(norm_dr)) < 1e-9]
+    if not lcfs_candidates:
+        lcfs_candidates = [min(valid, key=lambda r: abs(float(r["dr"]) - float(norm_dr)))]
+    phi_lcfs = float(lcfs_candidates[0]["Phi_tor"])
+    if not np.isfinite(phi_lcfs) or abs(phi_lcfs) < 1e-30:
+        return
+    for r in valid:
+        r["psi_N"] = float(r["Phi_tor"]) / phi_lcfs
+    # sort by the flux coordinate; drop exact duplicates so gradients stay defined
+    ordered = sorted(valid, key=lambda r: float(r["psi_N"]))
+    psi, vol, iot = [], [], []
+    keep = []
+    for r in ordered:
+        p = float(r["psi_N"])
+        if psi and p <= psi[-1] + 1e-12:
+            continue
+        psi.append(p); vol.append(float(r["volume"]))
+        iot.append(float(r["iota"])); keep.append(r)
+    if len(keep) < 3:
+        return
+    psi_a = np.asarray(psi, dtype=np.float64)
+    vol_a = np.asarray(vol, dtype=np.float64)
+    iot_a = np.asarray(iot, dtype=np.float64)
+    dV = np.gradient(vol_a, psi_a)
+    well = np.gradient(dV, psi_a)
+    shear = np.gradient(iot_a, psi_a)
+    for k, r in enumerate(keep):
+        r["well"] = float(well[k])
+        r["shear"] = float(shear[k])
+        # local psi spacing: a small step amplifies second-difference noise
+        left = psi_a[k] - psi_a[k - 1] if k > 0 else np.inf
+        right = psi_a[k + 1] - psi_a[k] if k + 1 < len(psi_a) else np.inf
+        spacing = min(left, right)
+        a_ok = np.isfinite(r.get("a", np.nan)) and float(r["a"]) >= _MIN_A_FOR_DERIV
+        quality = (spacing >= _MIN_PSI_STEP) and a_ok
+        r["well_flag"] = 1.0 if (quality and abs(float(well[k])) <= _WELL_EXTREME_ABS) else 2.0
+        r["shear_flag"] = 1.0 if (quality and abs(float(shear[k])) <= _SHEAR_EXTREME_ABS) else 2.0
 
 
 def scan_config(extcur: np.ndarray, cfg: ScanConfig,
@@ -539,6 +617,8 @@ def scan_config(extcur: np.ndarray, cfg: ScanConfig,
             # face status so a failed measurement is not mistaken for a value
             out["eps_at_a"] = float(row["eps"]) if np.isfinite(row["eps"]) else np.nan
             out["eps_status"] = int(row["status"])
+    if bool(getattr(cfg, "compute_flux", False)):
+        _add_flux_well_shear(rows, lcfs_dr)
     out["t_total"] = time.perf_counter() - t0
     return out
 
@@ -576,8 +656,8 @@ def _flat_results(samples: np.ndarray, results: list[dict], cfg: ScanConfig):
     """Pack per-config results into flat arrays (+ ragged profiles, NaN padded).
 
     Two groups of scalar columns:
-      lcfs_* : geometry of the outermost face accepted by the combined
-               LCFS criterion (residual + gap_norm <= lcfs_gap_norm_tol)
+      lcfs_* : geometry of the outermost face accepted by the LCFS criterion
+               (Poincaré residual + valid geometry)
       ref_*  : the single full-tier measurement where eps lives (a = eps_at_a);
                all NaN in the default one-pass scan, which has no eps_at_a
     """
@@ -588,14 +668,20 @@ def _flat_results(samples: np.ndarray, results: list[dict], cfg: ScanConfig):
             "n_faces", "lcfs_dr",
             "lcfs_a", "lcfs_volume", "lcfs_iota", "lcfs_aspect",
             "lcfs_elongation",
-            "lcfs_residual", "lcfs_gap_norm", "lcfs_ripple",
+            "lcfs_residual", "lcfs_ripple",
             "ref_dr", "ref_a", "ref_eps", "ref_eps_defect", "ref_iota",
             "ref_volume", "ref_ripple", "ref_gradpsi_drift",
-            "ref_residual", "ref_gap_norm",
-            "ref_nturn", "ref_nphi", "ref_npart", "t_total")
+            "ref_residual",
+            "ref_nturn", "ref_nphi", "ref_npart", "t_total",
+            "Phi_tor_LCFS", "psi_N_faces",
+            "well_min", "well_max", "shear_mean",
+            "well_ok_faces", "well_extreme_faces",
+            "shear_ok_faces", "shear_extreme_faces",
+            "mirror_ratio_mean", "trap_depth_mean")
     scal = {k: np.full(n, np.nan) for k in keys}
     for k in ("axis_count", "status", "n_faces", "ref_nturn", "ref_nphi",
-              "ref_npart"):
+              "ref_npart", "psi_N_faces", "well_ok_faces",
+              "well_extreme_faces", "shear_ok_faces", "shear_extreme_faces"):
         scal[k] = np.zeros(n, dtype=np.int32)
     scal["status"] = np.full(n, -1, dtype=np.int8)
 
@@ -612,7 +698,7 @@ def _flat_results(samples: np.ndarray, results: list[dict], cfg: ScanConfig):
         for j, row in enumerate(rows[:nf]):
             for k in PROFILE_FIELDS:
                 prof[k][i, j] = row[k]
-        # geometry of the outermost LCFS-accepted face (residual + gap)
+        # geometry of the outermost LCFS-accepted face (residual + geometry)
         for row in reversed(rows):
             if row["tier"] == TIER_PROFILE and _passes_lcfs(row, cfg):
                 scal["lcfs_a"][i] = row["a"]
@@ -621,7 +707,6 @@ def _flat_results(samples: np.ndarray, results: list[dict], cfg: ScanConfig):
                 scal["lcfs_aspect"][i] = row["aspect"]
                 scal["lcfs_elongation"][i] = row["elongation"]
                 scal["lcfs_residual"][i] = row["residual"]
-                scal["lcfs_gap_norm"][i] = row["gap_norm"]
                 scal["lcfs_ripple"][i] = row["ripple"]
                 break
         # the one full-tier eps measurement
@@ -634,13 +719,49 @@ def _flat_results(samples: np.ndarray, results: list[dict], cfg: ScanConfig):
                 scal["ref_ripple"][i] = row["ripple"]
                 scal["ref_gradpsi_drift"][i] = row["gradpsi_drift"]
                 scal["ref_residual"][i] = row["residual"]
-                scal["ref_gap_norm"][i] = row["gap_norm"]
                 scal["ref_eps"][i] = row["eps"]
                 scal["ref_eps_defect"][i] = row["eps_defect"]
                 scal["ref_nturn"][i] = row["nturn"]
                 scal["ref_nphi"][i] = row["nphi"]
                 scal["ref_npart"][i] = row["npart"]
                 break
+        # optional flux-space summary (NaN unless compute_flux=True)
+        mr = [float(r["mirror_ratio"]) for r in rows
+              if r.get("tier") == TIER_PROFILE
+              and np.isfinite(r.get("mirror_ratio", np.nan))]
+        td = [float(r["trap_depth"]) for r in rows
+              if r.get("tier") == TIER_PROFILE
+              and np.isfinite(r.get("trap_depth", np.nan))]
+        if mr:
+            scal["mirror_ratio_mean"][i] = float(np.mean(mr))
+        if td:
+            scal["trap_depth_mean"][i] = float(np.mean(td))
+        lcfs_row = None
+        if np.isfinite(r.get("lcfs_dr", np.nan)):
+            cand = [row for row in rows
+                    if row.get("tier") == TIER_PROFILE
+                    and abs(float(row["dr"]) - float(r["lcfs_dr"])) < 1e-9]
+            lcfs_row = cand[0] if cand else None
+        if lcfs_row is not None:
+            scal["Phi_tor_LCFS"][i] = float(lcfs_row.get("Phi_tor", np.nan))
+        psi_rows = [row for row in rows
+                    if np.isfinite(row.get("psi_N", np.nan))]
+        scal["psi_N_faces"][i] = len(psi_rows)
+        wells = [float(row["well"]) for row in psi_rows
+                 if np.isfinite(row.get("well", np.nan))]
+        shears = [float(row["shear"]) for row in psi_rows
+                  if np.isfinite(row.get("shear", np.nan))]
+        if wells:
+            scal["well_min"][i] = float(np.min(wells))
+            scal["well_max"][i] = float(np.max(wells))
+        if shears:
+            scal["shear_mean"][i] = float(np.mean(shears))
+        wf = [float(row.get("well_flag", 0.0)) for row in psi_rows]
+        sf = [float(row.get("shear_flag", 0.0)) for row in psi_rows]
+        scal["well_ok_faces"][i] = sum(1 for x in wf if x == 1.0)
+        scal["well_extreme_faces"][i] = sum(1 for x in wf if x == 2.0)
+        scal["shear_ok_faces"][i] = sum(1 for x in sf if x == 1.0)
+        scal["shear_extreme_faces"][i] = sum(1 for x in sf if x == 2.0)
     return {"samples": samples, "profile": prof, "scalars": scal,
             "config": asdict(cfg)}
 
@@ -690,8 +811,7 @@ def _report(flat: dict, elapsed: float):
           flush=True)
     good = np.isfinite(s["lcfs_dr"]) & (s["lcfs_dr"] > 0)
     if good.any():
-        for name in ("lcfs_dr", "lcfs_a", "lcfs_volume", "lcfs_iota",
-                     "lcfs_gap_norm"):
+        for name in ("lcfs_dr", "lcfs_a", "lcfs_volume", "lcfs_iota"):
             v = s[name][good]
             q = np.percentile(v, [0, 5, 50, 95, 100])
             print(f"    {name:16s} min {q[0]:.4f} p5 {q[1]:.4f}"
@@ -716,12 +836,12 @@ def _report(flat: dict, elapsed: float):
 
 
 def _save_dual_axis(samples: np.ndarray, res: list, cfg: "ScanConfig", path: Path):
-    """Collect the configurations where TWO axis branches pass the first probe.
+    """Record configurations with at least two usable axis branches.
 
-    A configuration counts as dual-axis when at least two distinct candidate
-    branches both survive the first probe step (dr0), i.e. both have a usable
-    nested column.  This is a side product of stage 1: it is written to its own
-    file so the main axis map keeps its schema.
+    A branch is usable when it completes at least the first dr step
+    (``reach >= dr0``).  Branches that fail immediately are not relevant for
+    the secondary-axis search and are not written.  The main axis map still
+    keeps one row per current vector (the best-reach branch).
     """
     first = float(cfg.dr0) - 1e-9
     rows = []

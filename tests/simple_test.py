@@ -1,32 +1,32 @@
 #!/usr/bin/env python3
-"""Simple smoke test for the ripplepy H1 pipeline.
+"""Interactive single-configuration test for ripplepy.
 
-Loads the H1 mgrid, finds the magnetic axis, computes eps_eff^(3/2) on a
-surface offset from the axis, and (optionally) plots the traced field line.
-
-Fails loudly with a clear reason instead of crashing on a None result.
+No LCFS criterion is applied here.  The radial walk continues until the
+field-line integration itself fails, and every surface is recorded with all
+diagnostic values.  Poincaré sections of all traced surfaces are labelled with
+dr / residual so the user can choose the LCFS visually.
 
 Run:  python tests/simple_test.py
 """
 
-import os
+import csv
 import sys
 import time
 from pathlib import Path
 
 import numpy as np
 
-from ripplepy import (
-    calculate_plasma_params,
-    compute_epstot,
-    compute_initial_gradpsi_nemov,
-    fieldline_smoothness_poincare,
-    find_axis,
-    initialize_mgrid_field,
-    plot_fieldline_3d,
-    set_extcur,
-    set_trace_parameters,
-    trace_fieldline,
+from ripplepy import initialize_mgrid_field, set_extcur, trace_fieldline
+from ripplepy.radial_scan import (
+    ST_TRACE,
+    STATUS_NAMES,
+    TIER_PROFILE,
+    ScanConfig,
+    _add_flux_well_shear,
+    _axis_ref,
+    _pick_axis,
+    find_axis_multi_guess,
+    measure_surface,
 )
 
 # ---------------------------------------------------------------------------
@@ -37,202 +37,268 @@ BASE = Path(__file__).resolve().parent.parent
 MGRID_PATH = str(BASE / "tests" / "test_file" / "mgrid_h1_design.nc")
 NFP = 3
 FULL_TORUS = False
-# EXTCUR = [50000.0, 5000.0, 5000, -80000.0, -40000.0]
-# INITIAL_RZ = (1.25, 0.0)
-EXTCUR = [50000.0, 3.24e3, 335.0, -64819.6, -75649.9]
-INITIAL_RZ = (1.137, 0.0)
-DELTA_R = 0.08      # radial offset of the traced surface from the axis
+EXTCUR = np.array([50000.0, 5000.0, 5000.0, -80000.0, -40000.0])
+
 NTURN = 200
 NPHI = 360
-NPART = 5000
-PLOT = True              # set False on a headless machine (needs plotly)
-AXIS_Z_TOL =1e-4        # |Z_axis| tolerance (stellarator-symmetry check)
+NPART = 500
+DR0 = 0.02
+DR_STEP = 0.01
 
-# Radial health scan: N_RADIAL field lines from near the axis out to DELTA_R.
-# Their phi=0 Poincare sections reveal nested healthy surfaces vs broken cores.
-N_RADIAL = 10            # field lines between the axis and DELTA_R
-POINCARE_NTURN = 200     # turns per line (enough to fill the section)
-RADIAL_MIN_FRAC = 0.05   # innermost radius = RADIAL_MIN_FRAC * DELTA_R
-RADIAL_PARALLEL = True   # parallelise the radial traces (serial fallback)
+PLOT = True
+CSV_PATH = BASE / "tests" / "simple_test_faces.csv"
 
 
-def _trace_section(start):
-    """Trace one field line starting at radius start[0] (parallel worker).
-
-    With fork-start multiprocessing (Linux default) the worker inherits the
-    loaded mgrid and extcur from the parent, so no re-initialisation is needed.
-    Returns (start_r, istate, fieldline).
-    """
-    start = np.array([start[0], start[1]], dtype=np.float64, order="F")
-    fld, ist = trace_fieldline(initial_rz=start, nturn=POINCARE_NTURN,
-                               nphi=NPHI, verbose=False)
-    return float(start[0]), int(ist), fld
+def _v(x, spec=".6g"):
+    try:
+        if x is None or not np.isfinite(float(x)):
+            return "NaN"
+        return format(float(x), spec)
+    except Exception:
+        return "NaN"
 
 
-def _section_is_smooth(fld, axis_rz):
-    """Same phi=0 Poincare FFT test the mapping oracle uses (L2/L3)."""
-    smooth, _ = fieldline_smoothness_poincare(
-        fld, POINCARE_NTURN, NPHI, axis_rz=axis_rz, n_harmonics=8,
-        residual_rms_frac_tol=0.05, max_angular_gap=1.0, min_points=16)
-    return bool(smooth)
+def _print_profile(rows):
+    cols = (
+        "idx  dr     a      iota   vol        eps        Phi_tor     psi_N"
+        "   well     wf  shear    sf  Bmean  Bmax   Bmin   ripple  mirror  trap"
+        "   res    status"
+    )
+    print("eps* = eps_defect (face rejected by residual gate, value still computed)")
+    print(cols)
+    print("-" * len(cols))
+    for i, r in enumerate(rows):
+        eps_ok = r.get("eps", np.nan)
+        eps_any = eps_ok if np.isfinite(eps_ok) else r.get("eps_defect", np.nan)
+        eps_mark = "" if np.isfinite(eps_ok) else "*"
+        print(
+            f"{i:2d}  {_v(r.get('dr'), '.3f'):>5}  {_v(r.get('a'), '.4f'):>6}  "
+            f"{_v(r.get('iota'), '.4f'):>6}  {_v(r.get('volume'), '.3e'):>9}  "
+            f"{_v(eps_any, '.4e') + eps_mark:>11}  {_v(r.get('Phi_tor'), '.4e'):>10}  "
+            f"{_v(r.get('psi_N'), '.4f'):>6}  {_v(r.get('well'), '.4e'):>9}  "
+            f"{_v(r.get('well_flag'), '.0f'):>2}  {_v(r.get('shear'), '.3e'):>8}  "
+            f"{_v(r.get('shear_flag'), '.0f'):>2}  {_v(r.get('Bmean'), '.3f'):>5}  "
+            f"{_v(r.get('Bmax'), '.3f'):>5}  {_v(r.get('Bmin'), '.3f'):>5}  "
+            f"{_v(r.get('ripple'), '.3f'):>6}  {_v(r.get('mirror_ratio'), '.3f'):>6}  "
+            f"{_v(r.get('trap_depth'), '.3f'):>5}  {_v(r.get('residual'), '.3f'):>5}  "
+            f"{STATUS_NAMES.get(int(r.get('status', -1)), '?'):>9}"
+        )
 
 
-def _plot_radial_poincare(axis_rz, results, outpath, title):
-    """Scatter the phi=0 section of every successfully traced radius.
+def _print_outer(row, axis_rz, axis_count, axis_reach, rows):
+    print("\n" + "=" * 72)
+    print("outermost traced surface (NOT an automatic LCFS decision)")
+    print("=" * 72)
+    print(f"  currents (kA)       : {np.round(EXTCUR / 1e3, 5).tolist()}")
+    print(f"  axis R / Z         : {_v(axis_rz[0], '.5f')}  /  {_v(axis_rz[1], '.5f')}")
+    print(f"  axis_count / reach : {axis_count}  /  {_v(axis_reach, '.4f')} m")
+    print(f"  traced surfaces    : {len(rows)}")
+    print(f"  dr                 : {_v(row.get('dr'), '.4f')} m")
+    print(f"  a (volume-equiv.)  : {_v(row.get('a'), '.5f')} m")
+    print(f"  volume             : {_v(row.get('volume'), '.5e')} m^3")
+    print(f"  iota               : {_v(row.get('iota'), '.5f')}")
+    print(f"  aspect / elongation: {_v(row.get('aspect'), '.3f')}  /  {_v(row.get('elongation'), '.3f')}")
+    print(f"  residual           : {_v(row.get('residual'), '.4f')}")
+    print(f"  Bmean/Bmax/Bmin    : {_v(row.get('Bmean'), '.4f')} / "
+          f"{_v(row.get('Bmax'), '.4f')} / {_v(row.get('Bmin'), '.4f')} T")
+    print(f"  ripple             : {_v(row.get('ripple'), '.4f')}")
+    print(f"  mirror_ratio       : {_v(row.get('mirror_ratio'), '.4f')}")
+    print(f"  trap_depth         : {_v(row.get('trap_depth'), '.4f')}")
+    print(f"  eps_eff^(3/2)      : {_v(row.get('eps'), '.6e')}")
+    print(f"  eps_defect         : {_v(row.get('eps_defect'), '.6e')}")
+    print(f"  Phi_tor            : {_v(row.get('Phi_tor'), '.6e')} Wb")
+    print(f"  psi_N              : {_v(row.get('psi_N'), '.6f')}  (normalised to last successful trace with finite flux)")
+    print(f"  well / flag        : {_v(row.get('well'), '.6e')}  /  {_v(row.get('well_flag'), '.0f')}")
+    print(f"  shear / flag       : {_v(row.get('shear'), '.6e')}  /  {_v(row.get('shear_flag'), '.0f')}")
+    print(f"  r_loc mean/min/max : {_v(row.get('r_loc_mean'), '.4f')} / "
+          f"{_v(row.get('r_loc_min'), '.4f')} / {_v(row.get('r_loc_max'), '.4f')} m")
+    print(f"  drift              : {_v(row.get('drift'), '.4e')} m")
+    print(f"  rational_dist      : {_v(row.get('rational_dist'), '.4f')}")
+    print(f"  gradpsi_drift      : {_v(row.get('gradpsi_drift'), '.4f')}")
+    print(f"  geom_ok / status   : {_v(row.get('geom_ok'), '.0f')} / "
+          f"{STATUS_NAMES.get(int(row.get('status', -1)), '?')}")
+    print("  flags: 0=not computed, 1=usable, 2=extreme/unreliable")
 
-    Each radius is colour-coded by its radial OFFSET from the axis.  Healthy
-    nested surfaces appear as a family of clean closed curves; broken
-    interiors show up as scattered sections.  The same FFT smoothness test
-    the mapping oracle uses is printed per layer, so a "looks messy" layer can
-    be compared against the numeric verdict.
-    """
+
+def _write_csv(rows):
+    keys = ("dr", "a", "iota", "volume", "eps", "eps_defect", "Phi_tor",
+            "psi_N", "well", "well_flag", "shear", "shear_flag",
+            "Bmean", "Bmax", "Bmin", "ripple", "mirror_ratio", "trap_depth",
+            "residual", "status", "istate", "geom_ok")
+    with open(CSV_PATH, "w", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=keys, extrasaction="ignore")
+        w.writeheader()
+        for r in rows:
+            w.writerow({k: r.get(k, np.nan) for k in keys})
+    print(f"  all faces csv: {CSV_PATH}")
+
+
+def _plot_poincare(axis_rz, entries, outpath):
     try:
         import matplotlib
         matplotlib.use("Agg")
         import matplotlib.pyplot as plt
     except ImportError:
-        print(f"  (matplotlib unavailable; skip poincare plot {outpath})")
+        print("  (matplotlib unavailable; skip poincare plot)")
         return
-    plt.figure(figsize=(6, 6))
-    n_ok = 0
-    n_smooth = 0
-    print("    dr      res      gap     verdict   (res<=0.05, gap<=1.0)")
-    for r0, ist, fld in results:
-        if ist != 0 or fld is None:
-            continue
-        idx = np.arange(0, fld.shape[0], NPHI)      # phi=0 section per turn
-        # Colour by the radial OFFSET from the axis: r0 is the ABSOLUTE R of
-        # the start point (~1.1-1.2), so plotting it raw with vmax=DELTA_R
-        # saturates every layer to yellow and hides which curve is which.
-        r_off = float(r0) - float(axis_rz[0])
-        plt.scatter(fld[idx, 0], fld[idx, 1], s=3, alpha=0.7,
-                    c=np.full(len(idx), r_off), cmap="viridis",
-                    vmin=0.0, vmax=DELTA_R)
-        n_ok += 1
-        _, m = fieldline_smoothness_poincare(
-            fld, POINCARE_NTURN, NPHI, axis_rz=axis_rz, n_harmonics=8,
-            residual_rms_frac_tol=0.05, max_angular_gap=1.0, min_points=16)
-        res = m.get("residual_rms_frac", np.nan)
-        gap = m.get("max_gap_rad", np.nan)
-        smooth = bool(_section_is_smooth(fld, axis_rz))
-        n_smooth += int(smooth)
-        print(f"    {r_off:5.3f}  {res:7.3f}  {gap:6.2f}   "
-              f"{'smooth' if smooth else 'BROKEN'}")
-    plt.scatter([axis_rz[0]], [axis_rz[1]], c="red", marker="x", s=90,
-                label="axis")
-    plt.axis("equal")
-    plt.xlabel("R (m)")
-    plt.ylabel("Z (m)")
-    plt.title(title)
-    plt.colorbar(label="radial offset from axis r (m)")
-    plt.tight_layout()
-    plt.savefig(outpath, dpi=150)
-    plt.close()
-    print(f"  poincare section: {n_smooth}/{n_ok} layers are smooth closed "
-          f"curves ({n_ok - n_smooth} broken) -> {outpath}")
+    fig, ax = plt.subplots(figsize=(7.6, 6.4))
+    n = len(entries)
+    cmap = plt.get_cmap("viridis")
+    for k, (row, fld) in enumerate(entries):
+        dr = float(row["dr"])
+        idx = np.arange(0, fld.shape[0], NPHI)
+        res = row.get("residual", np.nan)
+        ax.scatter(fld[idx, 0], fld[idx, 1], s=4, alpha=0.8,
+                   color=cmap(k / max(n - 1, 1)),
+                   label=f"dr={dr:.3f}  res={res:.3f}")
+    ax.scatter([axis_rz[0]], [axis_rz[1]], c="red", marker="x", s=110,
+               label="axis", zorder=10)
+    ax.set_aspect("equal", adjustable="box")
+    ax.set_xlabel("R (m)")
+    ax.set_ylabel("Z (m)")
+    ax.set_title(f"{DEVICE} Poincaré section (phi=0): choose LCFS visually")
+    ax.legend(fontsize=6.5, loc="center left", bbox_to_anchor=(1.01, .5))
+    fig.tight_layout()
+    fig.savefig(outpath, dpi=180)
+    plt.close(fig)
+    print(f"  ✓ Poincaré: {outpath}")
+
+
+def _plot_3d(fld, axis_rz, outpath):
+    """Plot the traced field line itself (no equilibrium/surface reconstruction).
+
+    A field line on an irrational surface does not close after a finite number
+    of turns, so showing only two turns looks like an open curve.  Here the
+    complete traced line is drawn over all turns and coloured by |B|.
+    """
+    try:
+        import matplotlib
+        matplotlib.use("Agg")
+        import matplotlib.pyplot as plt
+        from mpl_toolkits.mplot3d.art3d import Line3DCollection
+        from matplotlib import cm, colors as mcolors
+    except ImportError:
+        print("  (matplotlib unavailable; skip 3D plot)")
+        return
+    R = fld[:, 0]; Z = fld[:, 1]; ph = fld[:, 2]; B = fld[:, 6]
+    X = R * np.cos(ph); Y = R * np.sin(ph)
+    pts = np.column_stack([X, Y, Z])
+    segs = np.stack([pts[:-1], pts[1:]], axis=1)
+    norm = mcolors.Normalize(vmin=float(np.nanpercentile(B, 2)),
+                             vmax=float(np.nanpercentile(B, 98)))
+    lc = Line3DCollection(segs, cmap="viridis", norm=norm, lw=.9)
+    lc.set_array(B[:-1])
+    fig = plt.figure(figsize=(7.0, 6.0))
+    ax = fig.add_subplot(111, projection="3d")
+    ax.add_collection3d(lc)
+    th = np.linspace(0, 2*np.pi, 360)
+    ax.plot(axis_rz[0] * np.cos(th), axis_rz[0] * np.sin(th),
+            np.full_like(th, axis_rz[1]), color="0.35", lw=.8, ls="--",
+            alpha=.8)
+    ax.set_box_aspect((1, 1, .35))
+    ax.view_init(elev=26, azim=-60)
+    ax.set_axis_off()
+    fig.colorbar(cm.ScalarMappable(norm=norm, cmap="viridis"), ax=ax,
+                 shrink=.62, pad=.04, label="|B| (T)")
+    nturn = len(fld) // NPHI
+    fig.suptitle(f"{DEVICE} LCFS field line (3-D), {nturn} turns", fontsize=11)
+    fig.tight_layout()
+    fig.savefig(outpath, dpi=200, bbox_inches="tight")
+    plt.close(fig)
+    print(f"  ✓ 3-D field line: {outpath}")
 
 
 def main():
-    print("=" * 60)
+    print("=" * 72)
     print(f"ripplepy simple test — {DEVICE}")
-    print("=" * 60)
+    print("=" * 72)
+    print(f"  extcur (kA): {np.round(EXTCUR / 1e3, 5).tolist()}")
+    print(f"  rule: trace dr={DR0:.3f}.. step {DR_STEP:.3f} until trace failure;")
+    print("        no LCFS/residual cut; trace until failure, choose LCFS visually")
 
     print("\n[1] Loading mgrid + initialising field ...")
     initialize_mgrid_field(MGRID_PATH, NFP, full_torus=FULL_TORUS)
     set_extcur(EXTCUR)
 
-    print("\n[2] Searching for the magnetic axis ...")
-    axis_rz, R0, axis_fieldline, ok = find_axis(
-        INITIAL_RZ, xtol=1e-8, max_iter=200,delta_r=0.01, verbose=True)
-    if not ok or axis_rz is None:
-        print(f"  ✗ Magnetic axis not found for extcur={EXTCUR}. "
-              "Check the coil currents / mgrid file.")
-        sys.exit(1)
-    # Own copy — never mutate find_axis' result array in place.
-    axis_rz = np.asarray(axis_rz, dtype=np.float64)
-    print(f"  ✓ Axis: R={axis_rz[0]:.4f}, Z={axis_rz[1]:.4f}, R0={R0:.4f}")
-    if abs(axis_rz[1]) > AXIS_Z_TOL:
-        print(f"  ⚠ |Z_axis| = {abs(axis_rz[1]):.4f} > tol = {AXIS_Z_TOL}: "
-              "configuration is off the symmetry plane — result may be unreliable")
-
-    # Field-line start point: copy + offset.
-    start_rz = np.array([axis_rz[0] + DELTA_R, axis_rz[1]], dtype=np.float64)
-    initial_gradpsi = compute_initial_gradpsi_nemov(
-        EXTCUR, start_rz[0], start_rz[1], verbose=False)
-
-    print(f"\n[3] Tracing field line + computing eps_eff^(3/2) "
-          f"(nturn={NTURN}, nphi={NPHI}, npart={NPART}) ...")
-    set_trace_parameters(NTURN, NPHI, npart=NPART, verbose=False)
-    t0 = time.time()
-    eps, bnd, fieldline_data, istate = compute_epstot(
-        start_rz, initial_gradpsi=initial_gradpsi,
-        return_fieldline=True, verbose=False,
+    cfg = ScanConfig(
+        mgrid_path=MGRID_PATH, nfp=NFP, full_torus=FULL_TORUS,
+        dr0=DR0, dr_step=DR_STEP, dr_max=1e3,  # not a stopping criterion
+        profile_nturn=NTURN, profile_npart=NPART,
+        walk_eps=True,
+        residual_tol=0.1,
+        smooth_n_harmonics=8,
+        compute_flux=True,
+        flux_grid=90,
     )
-    elapsed = time.time() - t0
-    if istate != 0 or eps is None:
-        print(f"  ✗ Field-line tracing / eps_eff failed (istate={istate}). "
-              "Try a different DELTA_R or extcur.")
+
+    print("\n[2] Axis search ...")
+    axes = find_axis_multi_guess(
+        rmin=cfg.rmin, rmax=cfg.rmax, rstep=cfg.rstep, z0=0.0,
+        xtol=1e-6, max_iter=100, delta_r=0.01,
+        axis_z_tol=cfg.axis_z_tol, nphi=cfg.axis_nphi)
+    if not axes:
+        print("  ✗ No magnetic axis found. Check mgrid / extcur.")
         sys.exit(1)
-    print(f"  ✓ eps_eff^(3/2) = {eps:.6e}  (time: {elapsed:.2f}s)")
-    print(f"  start_rz = ({start_rz[0]:.4f}, {start_rz[1]:.4f})")
+    ax, reach, axis_rz, ranked = _pick_axis(EXTCUR, axes, cfg)
+    if ax is None:
+        print("  ✗ No usable axis branch.")
+        sys.exit(1)
+    print(f"  ✓ axis R/Z = {axis_rz[0]:.6f} / {axis_rz[1]:.3e}  "
+          f"(reach={reach:.4f} m, branches={len(axes)})")
 
-    # calculate_plasma_params expects one-turn axis data with shape (nphi, 2);
-    # find_axis returns a 2-turn field-line array, so slice the axis explicitly.
-    axis_data = np.asarray(axis_fieldline[:NPHI, :2], dtype=np.float64)
-    vol, am, iota, geo = calculate_plasma_params(
-        fieldline_data, axis_data, NTURN, NPHI, R0, return_status=True)
-    if not geo.get("ok", False):
-        print(f"  ⚠ geometry check failed: {geo.get('why', 'unknown')}")
-    # am = sqrt(V / (2 pi^2 R0)) is the volume-equivalent MINOR radius; R0
-    # (the mean axis radius) is the major radius.
-    print(f"Volume  of plasma: {vol:.3e},minor radius = {am:.3e},iota = {iota:.3e}")
+    print("\n[3] Radial walk until trace failure ...")
+    t0 = time.perf_counter()
+    rows = []
+    dr = float(DR0)
+    while True:
+        row = measure_surface(EXTCUR, ax, dr, NTURN, NPHI, NPART,
+                              TIER_PROFILE, cfg, compute_eps=True,
+                              keep_fieldline=True)
+        rows.append(row)
+        if int(row.get("istate", -9999)) != 0 or row.get("status") == ST_TRACE:
+            print(f"  trace failed at dr={dr:.4f} (istate={row.get('istate')})")
+            break
+        dr += float(DR_STEP)
+    print(f"  walked {len(rows)} surfaces in {time.perf_counter() - t0:.2f}s")
+
+    ok_rows = [r for r in rows if int(r.get("istate", -9999)) == 0]
+    if not ok_rows:
+        print("  ✗ no successful trace; nothing to print.")
+        _print_profile(rows)
+        sys.exit(1)
+
+    # normalize psi/well/shear to the last successfully traced geometry face
+    norm_rows = [r for r in ok_rows
+                 if int(r.get("geom_ok", 0)) == 1
+                 and np.isfinite(r.get("Phi_tor", np.nan))]
+    if norm_rows:
+        _add_flux_well_shear(rows, float(norm_rows[-1]["dr"]),
+                              include_non_ok=True)
+
+    rows = sorted(rows, key=lambda r: float(r.get("dr", np.nan)))
+    print("\n[4] Per-surface diagnostics (LCFS is for you to choose)")
+    _print_profile(rows)
+
+    last_ok = [r for r in rows if int(r.get("istate", -9999)) == 0][-1]
+    print("\n[5] Outermost traced face (not an LCFS decision)")
+    _print_outer(last_ok, np.asarray(axis_rz), len(axes), reach, rows)
+    _write_csv(rows)
+
 
     if PLOT:
-        print("\n[4] Plotting the field line in 3D ...")
-        try:
-            fig = plot_fieldline_3d(fieldline_data, color_by_b=True)
-            # Headless-safe: save an interactive HTML (fig.show() opens a
-            # browser and can hang on a server without a display).
-            fig.show()
-            # save as a static PNG
-            out = BASE / "tests" / f"fieldline_dr{DELTA_R:g}.png"
-            fig.write_image(str(out), scale=2)
-            print(f"  ✓ 3D plot saved to {out}")
-        except ImportError:
-            print("  (plotly not installed — install with 'pip install plotly')")
-        except Exception as exc:
-            print(f"  (3D plot failed: {exc})")
-
-    # ── Radial health scan: N_RADIAL surfaces from near the axis out to
-    #    DELTA_R.  The phi=0 Poincare sections show whether the configuration
-    #    has healthy nested surfaces all the way out, or a broken core.
-    print(f"\n[{N_RADIAL}] tracing {N_RADIAL} field lines from the axis to "
-          f"delt_r={DELTA_R:.2f} (nturn={POINCARE_NTURN}) ...")
-    fracs = np.linspace(RADIAL_MIN_FRAC, 1.0, N_RADIAL)
-    starts = [(axis_rz[0] + DELTA_R * f, axis_rz[1]) for f in fracs]
-    if RADIAL_PARALLEL:
-        try:
-            import multiprocessing as mp
-            with mp.Pool(processes=min(N_RADIAL, os.cpu_count() or 1)) as pool:
-                results = pool.map(_trace_section, starts)
-            print(f"    (parallel: {len(results)} lines traced)")
-        except Exception as exc:
-            # e.g. local /dev/shm not writable -> multiprocessing cannot start
-            print(f"    (multiprocessing unavailable ({exc}); serial fallback)")
-            results = [_trace_section(s) for s in starts]
-    else:
-        results = [_trace_section(s) for s in starts]
-    n_ok = sum(1 for _, ist, _ in results if ist == 0)
-    failed = [round(r, 3) for r, ist, _ in results if ist != 0]
-    print(f"    clean surfaces: {n_ok}/{N_RADIAL}  "
-          f"(failed radii: {failed or 'none'})")
-    if PLOT:
-        out = BASE / "tests" / f"poincare_section_dr{DELTA_R:g}.png"
-        _plot_radial_poincare(
-            axis_rz, results, out,
-            f"{DEVICE} radial surfaces 0..{DELTA_R} m, extcur={EXTCUR}")
-
-    print("\nDone.")
+        print("\n[6] Plotting every traced face ...")
+        entries = []
+        for r in ok_rows:
+            fld = r.get("_fieldline")
+            if fld is not None and fld.shape[0] >= NPHI:
+                entries.append((r, fld))
+        if entries:
+            _plot_poincare(np.asarray(axis_rz), entries,
+                           BASE / "tests" / "poincare_lcfs.png")
+            _plot_3d(entries[-1][1], np.asarray(axis_rz),
+                     BASE / "tests" / "lcfs_3d.png")
+        else:
+            print("  ✗ no stored field lines available for plotting")
 
 
 if __name__ == "__main__":

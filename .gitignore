@@ -60,6 +60,13 @@ python/ripplepy/effective_ripple.py
 /log*
 /log_xgrid*
 
+# Local tool/binary caches (not part of the library)
+.cache/
+.tools/
+
+# External datasets / local mirror (not part of the library)
+hsx/
+
 # Test data and run-output directories (server-side data)
 tests/test_file/
 # 旧流程归档，仅本地保留（旧版本可从 git 历史取回）
@@ -72,6 +79,19 @@ tests/fieldline_cache/
 tests/benchmark_results/
 poster/*
 paper/*
+
+# Local paper drafts / Overleaf upload bundles
+paper_dev/
+paper_zh/
+paper_overleaf.zip
+paper_zh_overleaf.zip
+
+# Paper-specific analysis outputs and run directories
+tests/h1_full_scan/
+tests/paper_*
+tests/invariant_torus_prototype.npz
+tests/fit_global_quadratic.py
+tests/plot_scan_db.py
 
 # IDE / OS
 .vscode/

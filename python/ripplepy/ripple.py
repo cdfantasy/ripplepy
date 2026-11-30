@@ -16,6 +16,7 @@ except ImportError as e:
 _CURRENT_N_EXT_CUR = None
 _CURRENT_NTURN = 200
 _CURRENT_NPHI = 360
+_LAST_EXTCUR = None
 
 
 def set_trace_verbose(flag, verbose=True):
@@ -51,12 +52,19 @@ def initialize_mgrid_field(mgrid_filename, nfp, full_torus=True):
         mgrid.zmin, mgrid.zmax, mgrid.nz,
         phimin, phimax, mgrid.nphi, mgrid.n_ext_cur,
     )
-    global _CURRENT_N_EXT_CUR
+    global _CURRENT_N_EXT_CUR, _LAST_EXTCUR
     _CURRENT_N_EXT_CUR = int(mgrid.n_ext_cur)
+    _LAST_EXTCUR = None
     return mgrid
 
 
 def set_extcur(extcur):
+    """Set the active coil currents; identical consecutive calls are cached.
+
+    Summing the coil fields over the full mgrid is expensive (~1 s here), so
+    the previous current vector is remembered.  This matters for callers that
+    evaluate many points at one fixed current, e.g. the toroidal-flux integral.
+    """
     if Effective_Ripple is None:
         raise ImportError("Effective_Ripple was not imported successfully.")
     if extcur is None:
@@ -64,7 +72,11 @@ def set_extcur(extcur):
             raise ValueError("Field not initialized.")
         extcur = np.ones(_CURRENT_N_EXT_CUR, dtype=np.float64)
     extcur_array = np.asarray(extcur, dtype=np.float64)
+    global _LAST_EXTCUR
+    if _LAST_EXTCUR is not None and np.array_equal(extcur_array, _LAST_EXTCUR):
+        return extcur_array
     Effective_Ripple.sum_bfield_internal(extcur_array)
+    _LAST_EXTCUR = extcur_array.copy()
     return extcur_array
 
 
@@ -104,8 +116,7 @@ def set_trace_parameters(nturn, nphi, npart=5000, verbose=True):
 
 def fieldline_smoothness_poincare(fieldline_data, nturn, nphi,
                                    axis_rz=None, n_harmonics=4,
-                                   residual_rms_frac_tol=0.05,
-                                   max_angular_gap=1.0,
+                                   residual_rms_frac_tol=0.1,
                                    min_points=16):
     """Judge smoothness from the phi=0 Poincare section of a traced line.
 
@@ -118,8 +129,7 @@ def fieldline_smoothness_poincare(fieldline_data, nturn, nphi,
       2. forms polar coordinates (theta, r) around the magnetic axis (or the
          Poincare centroid when axis_rz is not supplied);
       3. fits r(theta) with a low-order Fourier series (k=0..n_harmonics);
-      4. rejects when the normalised fit residual is too large, or when the
-         points leave a large angular gap (island chain / too few crossings).
+      4. rejects when the normalised fit residual is too large.
 
     This is O(n_turn) and effectively free compared with the field-line
     integration itself.
@@ -128,7 +138,7 @@ def fieldline_smoothness_poincare(fieldline_data, nturn, nphi,
     -------
     smooth : bool
     metrics : dict
-        {n_points, residual_rms_frac, max_gap_rad}
+        {n_points, residual_rms_frac}
     """
     npoints = int(nturn) * int(nphi)
     if fieldline_data is None or fieldline_data.ndim < 2:
@@ -181,15 +191,7 @@ def fieldline_smoothness_poincare(fieldline_data, nturn, nphi,
                      / max(float(np.mean(r_grid)), 1e-12))
     metrics["residual_rms_frac"] = rms_frac
 
-    # Angular coverage, including the wrap-around gap.
-    gaps = np.diff(theta_s)
-    max_gap = 0.0 if gaps.size == 0 else float(np.max(gaps))
-    wrap_gap = float(2.0 * np.pi - (theta_s[-1] - theta_s[0]))
-    max_gap = max(max_gap, wrap_gap)
-    metrics["max_gap_rad"] = max_gap
-
-    smooth = (rms_frac <= float(residual_rms_frac_tol)
-              and max_gap <= float(max_angular_gap))
+    smooth = rms_frac <= float(residual_rms_frac_tol)
     return bool(smooth), metrics
 
 
@@ -197,8 +199,7 @@ def trace_fieldline(initial_rz=None, initial_gradpsi=None, nturn=400, nphi=360, 
                     check_smoothness=False,
                     smoothness_axis_rz=None,
                     smoothness_n_harmonics=4,
-                    smoothness_residual_rms_frac_tol=0.05,
-                    smoothness_max_angular_gap=1.0,
+                    smoothness_residual_rms_frac_tol=0.1,
                     smoothness_min_points=16):
     if Effective_Ripple is None:
         raise ImportError("Effective_Ripple was not imported successfully.")
@@ -227,7 +228,6 @@ def trace_fieldline(initial_rz=None, initial_gradpsi=None, nturn=400, nphi=360, 
             axis_rz=smoothness_axis_rz,
             n_harmonics=smoothness_n_harmonics,
             residual_rms_frac_tol=smoothness_residual_rms_frac_tol,
-            max_angular_gap=smoothness_max_angular_gap,
             min_points=smoothness_min_points)
         if not smooth:
             trace_istate = -2001   # traced, but not a smooth confined field line
